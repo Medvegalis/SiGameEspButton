@@ -16,6 +16,8 @@
 #include <esp_wifi.h>
 
 #include "Config.h"
+#include "NodeDisplay.h"
+#include "NodeRoster.h"
 #include "ProtocolLogic.h"
 #include "RadioPacket.h"
 #include "RadioPort.h"
@@ -25,6 +27,7 @@ namespace {
 constexpr uint8_t kPressMaxAttempts = 3;
 constexpr uint32_t kPressRetryIntervalMs = 150;
 constexpr uint32_t kHelloIntervalMs = 500;
+constexpr uint32_t kMacLogIntervalMs = 5000;
 
 protocol::EventIdAllocator eventIds;
 protocol::PressRetry pressRetry;
@@ -48,6 +51,20 @@ uint32_t buttonDownSince = 0;
 
 // Reusable frame buffer (header + payload + spare byte).
 uint8_t frameBuffer[RADIO_PACKET_BYTES + 1];
+
+// Roster cache from the internal kMsgRoster frame. Only ever replaced by a
+// fully valid snapshot (commit-on-success), so a truncated frame cannot
+// partially overwrite good names.
+char rosterNames[MAX_PLAYER_SLOTS][PLAYER_NAME_MAX];
+int32_t rosterSums[MAX_PLAYER_SLOTS];
+bool rosterPresent[MAX_PLAYER_SLOTS];
+bool rosterValid = false;
+
+// Signals the optional OLED renderer reads (see NodeRoster.h).
+bool canPressState = false;
+uint8_t acceptedSlot = 0xFF;
+uint32_t acceptedAtMs = 0;
+bool acceptedSeen = false;
 
 void sendHelloNow() {
   packetPack(frameBuffer, kMsgHello, BUTTON_SLOT, 0, nullptr, 0);
@@ -78,6 +95,7 @@ void handleState(const char* payload) {
   const bool canPress = doc["canPress"] | false;
   const int selectedPlayer =
       doc["selectedPlayer"].isNull() ? -1 : (int)(doc["selectedPlayer"] | -1);
+  canPressState = canPress;
 
   bool present = false;
   bool selected = false;
@@ -96,6 +114,8 @@ void handleState(const char* payload) {
   if (flashUntil == 0) {
     digitalWrite(NODE_LED_PIN, baseLedOn ? HIGH : LOW);
   }
+
+  nodeDisplay.notifyChanged();
 }
 
 void handleFeedback(const char* payload) {
@@ -111,12 +131,19 @@ void handleFeedback(const char* payload) {
   }
 
   const FeedbackKind kind = protocol::feedbackKindFromString(doc["kind"] | "");
+  const int player = doc["player"] | -1;
   const uint32_t now = millis();
 
   switch (kind) {
     case FeedbackKind::kAccepted:
       blinkPeriod = 80;
       flashUntil = now + 500;
+      acceptedSlot = (player >= 0 && player < MAX_PLAYER_SLOTS)
+                         ? (uint8_t)player
+                         : (uint8_t)BUTTON_SLOT;
+      acceptedAtMs = now;
+      acceptedSeen = true;
+      nodeDisplay.notifyChanged();  // show the winner screen
       break;
     case FeedbackKind::kRejected:
     case FeedbackKind::kOutOfRange:
@@ -130,6 +157,67 @@ void handleFeedback(const char* payload) {
   blinkOn = true;
   lastToggle = now;
   digitalWrite(NODE_LED_PIN, HIGH);
+}
+
+// Internal kMsgRoster payload: {"r":[[slot,"name",sum],...]} (present players
+// only, ascending slot). Parse into temporaries and commit only when the whole
+// frame is valid, so a truncated frame cannot partially overwrite good data.
+void handleRoster(const char* payload) {
+  JsonDocument doc;
+  if (deserializeJson(doc, payload) != DeserializationError::Ok) {
+    return;
+  }
+  if (!doc.is<JsonObject>()) {
+    return;
+  }
+  const JsonArray entries = doc["r"].as<JsonArray>();
+  if (entries.isNull()) {
+    return;
+  }
+
+  char names[MAX_PLAYER_SLOTS][PLAYER_NAME_MAX] = {};
+  int32_t sums[MAX_PLAYER_SLOTS] = {};
+  bool present[MAX_PLAYER_SLOTS] = {};
+  uint8_t count = 0;
+
+  for (JsonVariant value : entries) {
+    if (!value.is<JsonArray>()) {
+      return;
+    }
+    const JsonArray entry = value.as<JsonArray>();
+    if (entry.size() != 3u) {
+      return;
+    }
+
+    const int slot = entry[0] | -1;
+    if (slot < 0 || slot >= MAX_PLAYER_SLOTS || present[slot]) {
+      return;  // out-of-range or duplicate slot: reject the whole frame
+    }
+
+    const char* name = entry[1] | "";
+    if (name == nullptr) {
+      return;
+    }
+    const size_t nameLength = strlen(name);
+    if (nameLength >= PLAYER_NAME_MAX) {
+      return;  // over-long name: reject the whole frame
+    }
+
+    memcpy(names[slot], name, nameLength + 1);
+    sums[slot] = (int32_t)(entry[2] | 0);
+    present[slot] = true;
+    count++;
+  }
+
+  // Commit the complete snapshot.
+  for (uint8_t slot = 0; slot < MAX_PLAYER_SLOTS; slot++) {
+    memcpy(rosterNames[slot], names[slot], PLAYER_NAME_MAX);
+    rosterSums[slot] = sums[slot];
+    rosterPresent[slot] = present[slot];
+  }
+  rosterValid = true;
+  Serial.printf("ROSTER players=%u\n", (unsigned)count);
+  nodeDisplay.notifyChanged();
 }
 
 void pollRadio() {
@@ -150,6 +238,9 @@ void pollRadio() {
         break;
       case kMsgFeedback:
         handleFeedback(payload);
+        break;
+      case kMsgRoster:
+        handleRoster(payload);
         break;
       default:
         break;
@@ -211,6 +302,31 @@ void tickLed(uint32_t now) {
 
 }  // namespace
 
+// --- roster/state accessors for the optional display (NodeRoster.h) ---------
+const char* rosterName(uint8_t slot) {
+  if (slot >= MAX_PLAYER_SLOTS || !rosterPresent[slot]) {
+    return nullptr;  // slot has no player in the last good snapshot
+  }
+  return rosterNames[slot];
+}
+
+int32_t rosterSum(uint8_t slot) {
+  if (slot >= MAX_PLAYER_SLOTS || !rosterPresent[slot]) {
+    return 0;
+  }
+  return rosterSums[slot];
+}
+
+bool rosterReady() { return rosterValid; }
+
+bool nodeCanPress() { return canPressState; }
+
+bool nodeAcceptedFeedback(uint32_t now) {
+  return acceptedSeen && !elapsedSince(now, acceptedAtMs, NODE_ACCEPTED_HOLD_MS);
+}
+
+uint8_t nodeAcceptedSlot() { return acceptedSlot; }
+
 void nodeSetup() {
   Serial.begin(115200);
   delay(200);
@@ -218,6 +334,12 @@ void nodeSetup() {
   pinMode(NODE_BUTTON_PIN, INPUT_PULLUP);
   pinMode(NODE_LED_PIN, OUTPUT);
   digitalWrite(NODE_LED_PIN, LOW);
+
+  memset(rosterNames, 0, sizeof(rosterNames));
+  memset(rosterSums, 0, sizeof(rosterSums));
+  memset(rosterPresent, 0, sizeof(rosterPresent));
+  rosterValid = false;
+  nodeDisplay.begin();
 
   eventIds.seed(esp_random());
   radioOk = radio.begin();
@@ -230,19 +352,16 @@ void nodeSetup() {
 }
 
 void nodeLoop() {
-    
   const uint32_t now = millis();
 
-  //    static uint32_t lastDiag = 0;
-  // if (elapsedSince(now, lastDiag, 2000)) {
-  //   lastDiag = now;
-  //   uint8_t prim = 0;
-  //   wifi_second_chan_t sec = WIFI_SECOND_CHAN_NONE;
-  //   esp_wifi_get_channel(&prim, &sec);
-  //   Serial.printf("DIAG chip=%s ch=%d/%d mac=%s\n",
-  //                 ESP.getChipModel(), (int)prim, (int)sec,
-  //                 WiFi.macAddress().c_str());
+  // Repeat the boot MAC line: on USB CDC the monitor usually attaches after the
+  // board has already booted, so the setup() print is missed.
+  // static uint32_t lastMacLog = 0;
+  // if (elapsedSince(now, lastMacLog, kMacLogIntervalMs)) {
+  //   lastMacLog = now;
+  //   Serial.printf("NODE MAC=%s slot=%d\n", WiFi.macAddress().c_str(), BUTTON_SLOT);
   // }
+
   pollRadio();
   pollButton(now);
   pollHello(now);
@@ -251,6 +370,6 @@ void nodeLoop() {
   if (pressRetry.pollDue(now, &retryId)) {
     sendPressNow(retryId);
   }
-
   tickLed(now);
+  nodeDisplay.tick(now);
 }

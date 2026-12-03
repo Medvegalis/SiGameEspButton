@@ -20,6 +20,7 @@ enum RadioMsgId : uint8_t {
   kMsgPressAck = 4,  // bridge -> node   : press received, stop retrying
   kMsgState = 5,     // bridge -> node   : state snapshot (JSON)
   kMsgFeedback = 6,  // bridge -> node   : press outcome (JSON)
+  kMsgRoster = 7,    // bridge -> node   : names/scores snapshot (internal JSON)
 };
 
 #pragma pack(push, 1)

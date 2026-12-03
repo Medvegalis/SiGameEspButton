@@ -5,9 +5,37 @@
 #include <ArduinoJson.h>
 #include <string.h>
 
+namespace {
+
+// Copies `src` into `dst`, truncating to at most dstSize-1 bytes without
+// splitting a UTF-8 sequence (the cut never lands on a continuation byte
+// 0x80..0xBF). Names are Lithuanian in practice, so this matters (H3).
+void copyNameUtf8Safe(char* dst, size_t dstSize, const char* src) {
+  if (dstSize == 0) {
+    return;
+  }
+  if (src == nullptr) {
+    dst[0] = '\0';
+    return;
+  }
+
+  size_t len = strlen(src);
+  if (len >= dstSize) {
+    len = dstSize - 1;
+    while (len > 0 && (((unsigned char)src[len]) & 0xC0) == 0x80) {
+      len--;
+    }
+  }
+  memcpy(dst, src, len);
+  dst[len] = '\0';
+}
+
+}  // namespace
+
 HostLink::HostLink()
     : hasState_(false),
       stateRevision_(0),
+      rosterRevision_(0),
       stateLineLength_(0),
       lastFeedbackLength_(0),
       lastRxMs_(0),
@@ -27,6 +55,7 @@ void HostLink::begin(unsigned long baud) {
   lastHelloMs_ = 0;
   hasState_ = false;
   stateRevision_ = 0;
+  rosterRevision_ = 0;
   stateLineLength_ = 0;
   lastFeedbackLength_ = 0;
   state_ = HostState();
@@ -131,17 +160,22 @@ void HostLink::processLine(char* line) {
   if (strcmp(type, "state") == 0) {
     copyStateLine(start);
 
-    state_.sequence = doc["sequence"] | 0u;
-    state_.canPress = doc["canPress"] | false;
+    // Build the new snapshot aside first: roster changes must be detected
+    // before the previous names/scores are overwritten.
+    HostState next = state_;
+    next.sequence = doc["sequence"] | 0u;
+    next.canPress = doc["canPress"] | false;
     if (doc["selectedPlayer"].isNull()) {
-      state_.selectedPlayer = -1;
+      next.selectedPlayer = -1;
     } else {
-      state_.selectedPlayer = (int8_t)(doc["selectedPlayer"] | -1);
+      next.selectedPlayer = (int8_t)(doc["selectedPlayer"] | -1);
     }
 
     for (uint8_t i = 0; i < MAX_PLAYER_SLOTS; i++) {
-      state_.slots[i].present = false;
-      state_.slots[i].selected = false;
+      next.slots[i].present = false;
+      next.slots[i].selected = false;
+      next.slots[i].name[0] = '\0';
+      next.slots[i].sum = 0;
     }
     const JsonArray players = doc["players"].as<JsonArray>();
     for (JsonObject entry : players) {
@@ -149,8 +183,28 @@ void HostLink::processLine(char* line) {
       if (index < 0 || index >= MAX_PLAYER_SLOTS) {
         continue;
       }
-      state_.slots[index].present = true;
-      state_.slots[index].selected = entry["selected"] | false;
+      next.slots[index].present = true;
+      next.slots[index].selected = entry["selected"] | false;
+      copyNameUtf8Safe(next.slots[index].name,
+                       sizeof(next.slots[index].name), entry["name"] | "");
+      next.slots[index].sum = (int32_t)(entry["sum"] | 0);
+    }
+
+    // Only a name/sum (or presence) change bumps the roster revision. A state
+    // tick that only flips canPress/selected must not resend kMsgRoster.
+    bool rosterChanged = false;
+    for (uint8_t i = 0; i < MAX_PLAYER_SLOTS; i++) {
+      if (next.slots[i].present != state_.slots[i].present ||
+          next.slots[i].sum != state_.slots[i].sum ||
+          strcmp(next.slots[i].name, state_.slots[i].name) != 0) {
+        rosterChanged = true;
+        break;
+      }
+    }
+
+    state_ = next;
+    if (rosterChanged) {
+      rosterRevision_++;
     }
 
     hasState_ = true;

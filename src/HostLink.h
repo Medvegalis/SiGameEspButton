@@ -26,6 +26,10 @@ class HostLink {
   uint16_t stateLineLength() const { return stateLineLength_; }
   uint32_t stateRevision() const { return stateRevision_; }
 
+  // Bumped once per `state` frame whose roster names or scores changed. Used to
+  // push kMsgRoster without resending it on every canPress/selection tick.
+  uint32_t rosterRevision() const { return rosterRevision_; }
+
   const char* lastFeedbackLine() const { return lastFeedbackLine_; }
   uint16_t lastFeedbackLength() const { return lastFeedbackLength_; }
 
@@ -44,6 +48,7 @@ class HostLink {
   HostState state_;
   bool hasState_;
   uint32_t stateRevision_;
+  uint32_t rosterRevision_;
   char stateLine_[1024];
   uint16_t stateLineLength_;
   char lastFeedbackLine_[256];

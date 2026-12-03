@@ -20,11 +20,15 @@ enum class FeedbackKind : uint8_t {
 };
 
 // What the bridge keeps about one roster slot (state snapshot, section 5.1).
+// `name` and `sum` are mirrored from the host's `players[]` entries and are
+// also the source of the internal kMsgRoster frame sent to the nodes.
 struct PlayerSlotState {
   bool present;
   bool selected;
+  char name[PLAYER_NAME_MAX];
+  int32_t sum;
 
-  PlayerSlotState() : present(false), selected(false) {}
+  PlayerSlotState() : present(false), selected(false), sum(0) { name[0] = '\0'; }
 };
 
 // The bridge's working copy of the last `state` snapshot from the host.

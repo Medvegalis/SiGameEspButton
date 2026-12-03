@@ -23,6 +23,13 @@
 // Minimum room a compact 6-player `state` summary needs (JSON text).
 #define STATE_COMPACT_RESERVE 128
 
+// ---- Roster (internal bridge -> node frame, kMsgRoster) -------------------
+// Names travel as UTF-8. This frame is internal to the bridge <-> node link
+// and is NOT part of the PC protocol; ESP32-Protocol.md sections 4-5 are
+// unchanged.
+#define PLAYER_NAME_MAX 24      // bytes incl. NUL
+#define ROSTER_PAYLOAD_MAX 240  // ESP-NOW caps the frame at 250 incl. header+NUL
+
 // ---- Bridge per-slot status LEDs (env:bridge overrides these) --------------
 #ifndef LED_SLOT_0
 #define LED_SLOT_0 (-1)
@@ -59,6 +66,24 @@
 #ifndef BUTTON_SLOT
 #define BUTTON_SLOT 0
 #endif
+
+// ---- Optional node OLED (128x64 I2C SSD1306 / SH1106) ----------------------
+// Off by default; set NODE_OLED_ENABLE=1 in [env:node] when a panel is fitted.
+#ifndef NODE_OLED_ENABLE
+#define NODE_OLED_ENABLE 0
+#endif
+#ifndef NODE_OLED_SDA
+#define NODE_OLED_SDA 4
+#endif
+#ifndef NODE_OLED_SCL
+#define NODE_OLED_SCL 5
+#endif
+#ifndef NODE_OLED_ADDR
+#define NODE_OLED_ADDR 0x3C
+#endif
+#define NODE_DISPLAY_REFRESH_MS 250
+#define NODE_DISPLAY_BLANK_MS 60000
+#define NODE_ACCEPTED_HOLD_MS 3000
 
 // Optional local buttons on the bridge itself live in BridgePins.h.
 #include "BridgePins.h"

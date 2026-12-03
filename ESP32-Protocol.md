@@ -225,3 +225,10 @@ PC  → ESP  {"type":"feedback","version":1,"sequence":5,"player":1,"eventId":2,
 
 `players[].index` in `state` is the same zero-based slot as the `player` field in
 `press`, so the bridge can key its per-button LED state directly off `index`.
+
+---
+
+> **Internal note — not part of the PC protocol.** The bridge also sends an
+> ESP-NOW-only `kMsgRoster` frame (message id 7) to each node, carrying the
+> names/scores mirrored from the last `state` snapshot. It never travels over the
+> serial link, and sections 4–5 above are unchanged.

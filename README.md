@@ -24,6 +24,26 @@ node 0   ...  node 5
   `state`/`feedback` down and forwards node presses up (protocol §7.3).
 - The bridge is the only board wired to the PC.
 
+## Internal roster frame (`kMsgRoster`)
+
+The PC protocol is unchanged. To let a node render the full standings, the bridge
+keeps the names/scores from the last `state` snapshot (`HostState::slots[]`) and
+sends an internal ESP-NOW frame:
+
+- message id `kMsgRoster` (7), bridge → node unicast;
+- payload `{"r":[[slot,"name",sum],...]}`, present players only, ascending slot;
+- UTF-8 names with `"`, `\` and control bytes escaped; the payload is capped at
+  240 bytes and long names are truncated uniformly on a UTF-8 boundary, so every
+  present player still appears;
+- sent on node `hello` and whenever the roster revision changes — never on a
+  `canPress`/selection-only state tick.
+
+A node commits a roster only after the whole payload validates, so a truncated
+frame cannot partially overwrite good names. Names are assumed to be ASCII on
+the OLED; non-ASCII bytes are passed through unchanged (the 6x10 U8g2 font is
+ASCII-only). The node display is off by default: flip `NODE_OLED_ENABLE` to `1`
+in `[env:node]` when the panel is fitted.
+
 ## Building and flashing
 
 > `pio` is PlatformIO Core. If it is not on your `PATH`, use
@@ -46,8 +66,9 @@ Flash each node once with its own slot.
 |---|---|---|
 | Bridge | 0,1,2,3,6,7 | per-slot status LEDs 0..5 (see `LED_SLOT_n` in [`platformio.ini`](platformio.ini)) |
 | Bridge | `LED_LINK_PIN` (default none) | optional "PC link up" LED |
-| Node | 9 | button to GND (internal pull-up) |
+| Node | 3 | button to GND (internal pull-up) |
 | Node | 21 | status LED |
+| Node | 6 / 7 (optional) | I²C OLED SDA / SCL (`NODE_OLED_SDA` / `NODE_OLED_SCL`) |
 
 Bridge LED pins, node button/LED pins, and the local-button list are all
 overridable via `platformio.ini` `build_flags` (guarded with `#ifndef` in
@@ -62,6 +83,9 @@ overridable via `platformio.ini` `build_flags` (guarded with `#ifndef` in
 | [`src/RadioPort.h`](src/RadioPort.h) / [`src/RadioPort.cpp`](src/RadioPort.cpp) | ESP-NOW transport (broadcast from nodes, unicast back) |
 | [`src/RadioPacket.h`](src/RadioPacket.h) | fixed ESP-NOW frame layout |
 | [`src/ProtocolLogic.h`](src/ProtocolLogic.h) | pure protocol rules (eventId, retries, slots) |
+| [`src/RosterCodec.h`](src/RosterCodec.h) | pure encoder for the internal `kMsgRoster` frame |
+| [`src/NodeRoster.h`](src/NodeRoster.h) | roster/state accessors used by the node display |
+| [`src/NodeDisplay.h`](src/NodeDisplay.h) / [`src/NodeDisplay.cpp`](src/NodeDisplay.cpp) | optional node OLED standings display |
 | [`src/BridgeUi.h`](src/BridgeUi.h) / [`src/BridgeUi.cpp`](src/BridgeUi.cpp) | bridge LEDs |
 | [`src/node_main.cpp`](src/node_main.cpp) | node firmware |
 | [`src/arduino_main_stub.cpp`](src/arduino_main_stub.cpp) | node `setup()`/`loop()` glue |

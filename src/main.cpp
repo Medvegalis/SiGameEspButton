@@ -30,6 +30,7 @@
 #include "RadioPacket.h"
 #include "RadioPort.h"
 #include "RadioPeers.h"
+#include "RosterCodec.h"
 
 static_assert(MAX_PLAYER_SLOTS == 6,
               "The protocol defines exactly six player slots (0..5)");
@@ -49,6 +50,11 @@ static uint8_t packetBuffer[RADIO_PACKET_BYTES + 1];
 static char compactState[RADIO_PAYLOAD_MAX + 1];
 static_assert(RADIO_PACKET_BYTES + 1 >= RADIO_HEADER_BYTES + STATE_COMPACT_RESERVE,
               "frame buffer must hold a compact state packet");
+
+// Roster payload: built by RosterCodec and sent as kMsgRoster (internal frame).
+static char rosterPayload[ROSTER_PAYLOAD_MAX + 1];
+static uint32_t appliedRosterRevision = 0;
+static bool hasAppliedRoster = false;
 
 // eventId allocation for the bridge's own local buttons. Seeded from the
 // hardware RNG so a bridge reboot cannot make the host treat new presses as
@@ -141,6 +147,60 @@ static void publishStateToAll() {
   }
 }
 
+// Sends the current roster snapshot (names + summed scores) to one node. This
+// is an internal bridge -> node frame; the PC protocol is untouched.
+static void publishRosterTo(uint8_t slot) {
+  if (!hostLink.hasState()) {
+    return;  // nothing to mirror yet
+  }
+
+  const size_t length = roster::encode(hostLink.state(), rosterPayload,
+                                       sizeof(rosterPayload));
+  if (length == 0) {
+    return;  // could not render a frame that fits: send nothing
+  }
+
+  // Reuse packetBuffer for one pack/send at a time (H2: never nest builds).
+  packetPack(packetBuffer, kMsgRoster, slot, 0, rosterPayload,
+             (uint16_t)length);
+  radio.sendToNode(slot, reinterpret_cast<RadioPacket *>(packetBuffer));
+}
+
+static void publishRosterToAll() {
+  for (uint8_t slot = 0; slot < MAX_PLAYER_SLOTS; slot++) {
+    publishRosterTo(slot);
+  }
+}
+
+// A `hello` is answered with three frames in a row (ack, state, roster). The
+// node stages only one received frame at a time, so sending all three
+// back-to-back can drop the roster. Defer it by a short hop; it is idempotent.
+static constexpr uint32_t kRosterAfterHelloDelayMs = 50;
+static bool rosterPending[MAX_PLAYER_SLOTS] = {false};
+static uint32_t rosterScheduledAt[MAX_PLAYER_SLOTS] = {0};
+
+static void scheduleRoster(uint8_t slot, uint32_t now) {
+  if (slot >= MAX_PLAYER_SLOTS) {
+    return;
+  }
+  rosterPending[slot] = true;
+  rosterScheduledAt[slot] = now;
+}
+
+static void pollDeferredRoster(uint32_t now) {
+  for (uint8_t slot = 0; slot < MAX_PLAYER_SLOTS; slot++) {
+    if (!rosterPending[slot]) {
+      continue;
+    }
+    if (!elapsedSince(now, rosterScheduledAt[slot],
+                      kRosterAfterHelloDelayMs)) {
+      continue;
+    }
+    rosterPending[slot] = false;
+    publishRosterTo(slot);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Presses
 // ---------------------------------------------------------------------------
@@ -179,7 +239,7 @@ static void onHostFeedback(uint8_t slot, uint32_t eventId, FeedbackKind kind) {
 // ESP-NOW: node announces itself, then sends presses
 // ---------------------------------------------------------------------------
 
-static void pollRadio() {
+static void pollRadio(uint32_t now) {
   RadioPacket *packet = reinterpret_cast<RadioPacket *>(packetBuffer);
   while (radio.receive(packet)) {
       // Serial.printf("BRIDGE RX msg=%d slot=%d ev=%lu\n", packet->msgId,
@@ -191,11 +251,12 @@ static void pollRadio() {
     if (packet->msgId == kMsgHello) {
       // A node restarted, or is new: remember its MAC and answer with the
       // current snapshot so it can light its LED and stop broadcasting.
-      radio.registerNode(packet->slot, radio.lastSender());
-      packetPack(packetBuffer, kMsgHelloAck, packet->slot, 0, nullptr, 0);
-      radio.sendToNode(packet->slot,
-                       reinterpret_cast<RadioPacket *>(packetBuffer));
-      publishStateTo(packet->slot);
+      const uint8_t slot = packet->slot;
+      radio.registerNode(slot, radio.lastSender());
+      packetPack(packetBuffer, kMsgHelloAck, slot, 0, nullptr, 0);
+      radio.sendToNode(slot, reinterpret_cast<RadioPacket *>(packetBuffer));
+      publishStateTo(slot);
+      scheduleRoster(slot, now);  // rebooted node gets names/scores too
       continue;
     }
 
@@ -309,7 +370,9 @@ void setup() {
   static const uint8_t kNode1Mac[6] = { NODE_MAC_SLOT_1 };
   radio.registerNode(1, kNode1Mac);
   static const uint8_t kNode2Mac[6] = { NODE_MAC_SLOT_2 };
-  radio.registerNode(1, kNode2Mac);
+  radio.registerNode(2, kNode2Mac);
+  static const uint8_t kNode3Mac[6] = { NODE_MAC_SLOT_3 };
+  radio.registerNode(3, kNode3Mac);
   Serial.printf("BRIDGE: node slot 0 pre-registered (%02X:%02X:%02X:%02X:%02X:%02X)\n",
                 kNode0Mac[0], kNode0Mac[1], kNode0Mac[2], kNode0Mac[3],
                 kNode0Mac[4], kNode0Mac[5]);
@@ -339,7 +402,7 @@ void loop() {
 
   hostLink.poll();
   hostLink.handshakeTick(now);
-  pollRadio();
+  pollRadio(now);
   pollLocalButtons(now);
   ui.setLinkConnected(hostLink.connected() && !elapsedSince(
                                                   now, hostLink.lastRxMs(),
@@ -353,6 +416,20 @@ void loop() {
     hasApplied = true;
     publishStateToAll();
   }
+
+  // Names/scores change far less often than canPress/selection, so only push
+  // kMsgRoster when HostLink reports that the roster itself changed.
+  if (hostLink.hasState() &&
+      (!hasAppliedRoster ||
+       hostLink.rosterRevision() != appliedRosterRevision)) {
+    appliedRosterRevision = hostLink.rosterRevision();
+    hasAppliedRoster = true;
+    publishRosterToAll();
+  }
+
+  // Send the roster for a node that just said hello, after its state frame has
+  // had a chance to be consumed.
+  pollDeferredRoster(now);
 
   ui.tick(now);
 }
